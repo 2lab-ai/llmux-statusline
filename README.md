@@ -11,7 +11,7 @@ curl -fsSL https://2lab-ai.github.io/llmux-statusline/install.sh | bash
 With [llmux](https://github.com/2lab-ai/llmux) connected, the line can look like this.
 
 ```
-Fable 5 high | ctx 66% left 660k/1.0M | ~/2lab.ai/zbrain | main* ↑5 +313,-120 | CLD(10) 7d: 212% 7df: 292% | CDX(3) 7d: 243%
+Fable 5 high | ctx 66% left 660k/1.0M | ~/work/demo | main* ↑5 +313,-120 | CLD(10) 7d: 212% 7df: 292% | CDX(3) 7d: 243%
 ```
 
 ## Do I need llmux?
@@ -33,7 +33,7 @@ The maximum for those three accounts is 300%.
 |---|---|---|
 | Model | `Fable 5 high` / `sol[1m] max fast` | Model + effort level + `fast` when fast mode is on |
 | Context | `ctx 66% left 660k/1.0M` | Remaining context %, colored (green/yellow/red by usage), + remaining/total tokens |
-| Directory | `~/2lab.ai/zbrain` | cwd, `~`-relative, truncated to last 2 components when deep |
+| Directory | `~/work/demo` | cwd, `~`-relative, truncated to last 2 components when deep |
 | Git | `main* ↑5 ↓6 +313,-120` | Branch, `*` dirty, ahead/behind upstream, diff line stats vs HEAD (staged+unstaged) |
 | Rate limits | see below | llmux fleet sums, or the session's own 7d window |
 
@@ -81,10 +81,10 @@ The script detects whether the session is routed through an llmux daemon by look
   coupling cap (`rem7df_eff = min(rem7df, 2 × rem7d)`). A `five_hour` the harness
   may still send is ignored.
 
-The llmux path is strictly best-effort: no llmux binary, daemon down, a non-llmux
-`ANTHROPIC_BASE_URL`, or a port mismatch all silently fall back to the plain `7d:NN%`
-display when Claude Code provides weekly data. Otherwise, the status line omits
-that segment.
+If the llmux CLI is missing or the daemon returns no usable data, the script
+falls back to the session’s weekly limits. For local URLs, it also falls back
+when the daemon’s port differs from the port in `ANTHROPIC_BASE_URL`.
+If Claude Code provides no weekly data, the status line omits that segment.
 
 ## Install
 
@@ -153,7 +153,7 @@ the script queries it via `llmux status --json --remote host:port`.
 
 ```bash
 echo '{"model":{"display_name":"Fable 5"},"effort":{"level":"high"},"fast_mode":false,
-      "context_window":{"used_percentage":34,"remaining_percentage":66,"context_window_size":1000000},
+      "context_window":{"context_window_size":1000000,"current_usage":{"input_tokens":340000}},
       "workspace":{"current_dir":"'"$PWD"'"},
       "rate_limits":{"seven_day":{"used_percentage":45}}}' | bash statusline.sh
 ```
