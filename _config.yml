@@ -1,3 +1,19 @@
 title: llmux-statusline
-description: llmux-aware Claude Code statusline — one curl to install
+tagline: Claude Code status line for context and limits
+description: Track remaining context tokens, Git changes and weekly limits in Claude Code. Connect llmux to see capacity across Claude and Codex accounts.
+url: https://2lab-ai.github.io
+baseurl: /llmux-statusline
 theme: jekyll-theme-cayman
+
+# Cayman already renders the project name above the README.
+titles_from_headings:
+  strip_title: true
+
+# A plain URL keeps jekyll-seo-tag 2.8 from generating an invalid
+# "imageObject" type. The preview dimensions and alt text live in head-custom.
+defaults:
+  - scope:
+      path: "README.md"
+      type: pages
+    values:
+      image: /assets/statusline.png

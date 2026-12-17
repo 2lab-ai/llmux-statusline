@@ -1,0 +1,20 @@
+{% include head-custom-google-analytics.html %}
+{% if page.url == "/" %}
+{% assign image_alt = "Example weekly capacity in Claude Code with llmux. Three Claude accounts have 150% remaining in total and one Codex account has 96%." %}
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta property="og:image:alt" content="{{ image_alt | escape }}">
+<meta name="twitter:image:alt" content="{{ image_alt | escape }}">
+<script type="application/ld+json">
+{
+  "@context": "https://schema.org",
+  "@type": "SoftwareSourceCode",
+  "name": {{ site.title | jsonify }},
+  "description": {{ site.description | jsonify }},
+  "url": {{ page.url | absolute_url | jsonify }},
+  "codeRepository": "https://github.com/2lab-ai/llmux-statusline",
+  "programmingLanguage": "Bash",
+  "license": "https://github.com/2lab-ai/llmux-statusline/blob/main/LICENSE"
+}
+</script>
+{% endif %}
