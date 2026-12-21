@@ -1,25 +1,39 @@
 # llmux-statusline
 
-A single-file Claude Code statusline with [llmux](https://github.com/2lab-ai/llmux) fleet
-awareness.
+llmux-statusline is a single Bash script that adds a status line to Claude Code.
+It shows your model, remaining context, working directory, Git changes and weekly
+rate limits. It runs on macOS, Linux and WSL.
 
 ```bash
 curl -fsSL https://2lab-ai.github.io/llmux-statusline/install.sh | bash
 ```
 
-One compact line:
+With [llmux](https://github.com/2lab-ai/llmux) connected, the line can look like this.
 
 ```
-Fable 5 high | ctx 66% left 658k/1.0M | ~/2lab.ai/zbrain | main* ↑5 +313,-120 | CLD(10) 7d: 212% 7df: 292% | CDX(3) 7d: 243%
+Fable 5 high | ctx 66% left 660k/1.0M | ~/work/demo | main* ↑5 +313,-120 | CLD(10) 7d: 212% 7df: 292% | CDX(3) 7d: 243%
 ```
+
+## Do I need llmux?
+
+No. The script shows your session’s remaining weekly capacity and reset time
+when Claude Code reports them.
+With llmux, the status line shows the remaining capacity across your Claude and
+Codex accounts instead.
+
+## Why can the weekly percentage exceed 100%?
+
+llmux-statusline adds the remaining percentages for each account in a group.
+If three Claude accounts each have 50% left, you see `CLD(3) 7d: 150%`.
+The maximum for those three accounts is 300%.
 
 ## Segments
 
 | Segment | Example | Meaning |
 |---|---|---|
 | Model | `Fable 5 high` / `sol[1m] max fast` | Model + effort level + `fast` when fast mode is on |
-| Context | `ctx 66% left 658k/1.0M` | Remaining context %, colored (green/yellow/red by usage), + remaining/total tokens |
-| Directory | `~/2lab.ai/zbrain` | cwd, `~`-relative, truncated to last 2 components when deep |
+| Context | `ctx 66% left 660k/1.0M` | Remaining context %, colored (green/yellow/red by usage), + remaining/total tokens |
+| Directory | `~/work/demo` | cwd, `~`-relative, truncated to last 2 components when deep |
 | Git | `main* ↑5 ↓6 +313,-120` | Branch, `*` dirty, ahead/behind upstream, diff line stats vs HEAD (staged+unstaged) |
 | Rate limits | see below | llmux fleet sums, or the session's own 7d window |
 
@@ -29,26 +43,23 @@ The script detects whether the session is routed through an llmux daemon by look
 `ANTHROPIC_BASE_URL`:
 
 - **Routed through llmux** → it asks the daemon (`llmux status --json`, local or `--remote`)
-  and shows **fleet-wide sums** of window utilization per account group:
+  and shows the **total remaining capacity** for each account group:
 
   ```
-  CLD(8) 7d: 720% 7df: 320% | CDX(2) 7d: 213%
+  CLD(3) 7d: 150% 7df: 150% ↻1d2h | CDX(1) 7d: 96% ↻1d2h
   ```
 
-  - Numbers are **remaining capacity, summed** across accounts: `CLD(8)` = 8 claude
-    accounts; 3 accounts with 50% left each shows 150%. Ceiling = N×100%, 0% = fleet
-    exhausted.
+  - `CLD(3)` means three Claude accounts. At 0%, their weekly capacity is exhausted.
   - `7df` is effective remaining — the windows are coupled: a full 7df (Fable weekly)
     window costs ~50% of the 7d budget, so per account `rem7df_eff = min(rem7df, 2 × rem7d)`.
     A 7d-exhausted account contributes 0% on both windows even when its own 7df window
     looks fresh.
-  - There is no 5-hour window: no provider reports one since 2026-11, and llmux
-    ([#273](https://github.com/2lab-ai/llmux/pull/273)) no longer sends `five_hour`. A
-    `five_hour` an older daemon still sends is ignored.
+  - The status line omits the 5-hour window. [llmux dropped `five_hour`](https://github.com/2lab-ai/llmux/pull/273),
+    and the script ignores it when older daemons send it.
   - A **cold** (never-used) account has no window data yet and counts as 100% remaining.
   - **auth-failed** and operator-**paused** accounts serve nothing and are excluded from
     both the sums and the `(N)` count.
-  - `CDX(2)` — codex accounts, 7-day window only.
+  - `CDX(1)` means one Codex account. Only its 7-day window is shown.
   - `↻1d2h` after each group = time until the **soonest 7-day reset** among that
     group's usable accounts. Tiers: `1d2h` (dim), `17h10m` (<1 day, bright),
     `17m10s` (<1 hour, red — and the text inverts on alternating refreshes as a
@@ -70,9 +81,10 @@ The script detects whether the session is routed through an llmux daemon by look
   coupling cap (`rem7df_eff = min(rem7df, 2 × rem7d)`). A `five_hour` the harness
   may still send is ignored.
 
-The llmux path is strictly best-effort: no llmux binary, daemon down, a non-llmux
-`ANTHROPIC_BASE_URL`, or a port mismatch all silently fall back to the plain `7d:NN%`
-display — never an error in the statusline.
+If the llmux CLI is missing or the daemon returns no usable data, the script
+falls back to the session’s weekly limits. For local URLs, it also falls back
+when the daemon’s port differs from the port in `ANTHROPIC_BASE_URL`.
+If Claude Code provides no weekly data, the status line omits that segment.
 
 ## Install
 
@@ -105,7 +117,8 @@ cd llmux-statusline && ./install.sh
 }
 ```
 
-Manual install is the same two steps done by hand.
+For a manual install, copy the script and add the same settings by hand.
+Restart Claude Code or open a new session to see the status line.
 
 ## Configuration
 
@@ -140,7 +153,7 @@ the script queries it via `llmux status --json --remote host:port`.
 
 ```bash
 echo '{"model":{"display_name":"Fable 5"},"effort":{"level":"high"},"fast_mode":false,
-      "context_window":{"used_percentage":34,"remaining_percentage":66,"context_window_size":1000000},
+      "context_window":{"context_window_size":1000000,"current_usage":{"input_tokens":340000}},
       "workspace":{"current_dir":"'"$PWD"'"},
       "rate_limits":{"seven_day":{"used_percentage":45}}}' | bash statusline.sh
 ```
