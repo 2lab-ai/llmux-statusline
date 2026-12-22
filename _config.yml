@@ -17,3 +17,7 @@ defaults:
       type: pages
     values:
       image: /assets/statusline.png
+
+# Site ownership for Bing (Google's tag is in _includes). Bing re-checks the live page, so keep it.
+webmaster_verifications:
+  bing: E31F0F98AFF0BAAB227F708123FB8700
