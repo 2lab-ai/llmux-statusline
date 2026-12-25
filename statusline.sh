@@ -30,7 +30,12 @@
 #     are cached for LLMUX_STATUSLINE_CACHE_TTL seconds (default 10, 0 = off)
 #     in LLMUX_STATUSLINE_CACHE_DIR (default
 #     ${XDG_CACHE_HOME:-$HOME/.cache}/llmux-statusline), shared by every
-#     session. A cache hit costs no extra process.
+#     session. A cache hit costs no extra process;
+#   - an expired entry is recomputed by ONE detached process, never by the
+#     statusline itself. Claude Code cancels a statusline that is still running
+#     at the next refresh (SIGTERM to its whole process tree, found with
+#     /bin/ps), so work done inline that takes longer than the refresh interval
+#     is thrown away and started again, by every session, forever.
 
 # Hard requirement is jq only; degrade to a static line instead of erroring.
 if ! command -v jq >/dev/null 2>&1; then
@@ -56,8 +61,14 @@ LLMUX_BIN="${LLMUX_STATUSLINE_BIN:-llmux}"
 CACHE_TTL="${LLMUX_STATUSLINE_CACHE_TTL:-10}"
 case "$CACHE_TTL" in ''|*[!0-9]*|0?*) CACHE_TTL=10 ;; esac
 CACHE_DIR="${LLMUX_STATUSLINE_CACHE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/llmux-statusline}"
-LOCK_STALE="${LLMUX_STATUSLINE_LOCK_STALE:-30}" # s: a refresh lock this old belongs to a killed run
-case "$LOCK_STALE" in ''|*[!0-9]*|0*) LOCK_STALE=30 ;; esac
+LOCK_STALE="${LLMUX_STATUSLINE_LOCK_STALE:-600}" # s: a refresh is stopped, and its lock void, at this age
+case "$LOCK_STALE" in ''|*[!0-9]*|0*) LOCK_STALE=600 ;; esac
+REFRESH_WAIT="${LLMUX_STATUSLINE_REFRESH_WAIT:-1}" # s: how long a statusline waits for the refresh it started
+case "$REFRESH_WAIT" in ''|*[!0-9]*|0*) REFRESH_WAIT=1 ;; esac
+COST_FACTOR=10  # an entry that took N s to compute is good for at least 10 * N s
+COST_TTL_MAX=600
+NO_LOCK_GRACE=30 # s past the TTL before a run that cannot lock computes inline
+AGE_SHOWN=60    # s: a value this old is printed with its age
 
 # is_int <s>: a plain decimal integer that bash arithmetic reads exactly as awk
 # does (no octal-looking leading zeros, no overflow). Anything else takes the
@@ -182,36 +193,55 @@ now_s() { # -> NOW_T = wall clock now, no fork (+-1 s)
 # INVARIANT (the contract every change here must keep):
 #   1. A published entry is always complete.
 #   2. Its timestamp truthfully records when its data was read.
-#   3. A value taken from the cache is never shown once its age at print time
-#      is >= TTL + LOCK_STALE; it is recomputed once instead. A value computed
-#      during this run may age by this run's own blocking work before printing
-#      -- exactly as in main, which also computed git before a slow llmux call.
-# The refresh lock is advisory: it only spares duplicate refreshes. The
-# windows between an owner/age check and the mv/rm that follows are accepted:
-# their only possible effects are a duplicate refresh or, briefly, an older
-# but truthfully stamped entry replacing a newer one.
+#   3. At most one live refresh per key, however slow it is and however many
+#      sessions wait for it: an expired entry is served, not recomputed inline,
+#      while its refresh runs. A value AGE_SHOWN s old or more says so.
+#      (Where no lock can be made -- a read-only cache directory, a foreign or
+#      symlinked lock -- the cache is as good as off: every run computes.)
+#   4. A refresh outlives the statusline that started it, but not LOCK_STALE.
+# The refresh lock is advisory. The windows between an owner/age check and the
+# mv/rm that follows are accepted: their only possible effects are a duplicate
+# refresh or, briefly, an older but truthfully stamped entry replacing a newer
+# one.
 #
-# One entry file per key: ts, magic, key, A, B, "end", one per line. Every
-# computing run writes its own staging file (<entry>.tmp.<ts>.<pid>.<random>)
-# and publishes it with one `mv` (atomic rename) when it holds the lock or its
+# One entry file per key: ts, magic, key, A, B, cost (seconds the computation
+# took), "end", one per line. Every computing run writes its own staging file
+# (<entry>.tmp.<ts>.<pid>.<random>) and publishes it with one `mv` (atomic rename) when it holds the lock or its
 # data is newer than what is there (newest data wins). A run killed before its
 # mv/rm leaves the staging file: the lock holder removes it once LOCK_STALE old.
 # Only regular files are read; anything else, or anything that does not
 # parse, is a miss. The lock (<entry>.lock) is a directory holding the owner's
-# token "<ts>.<pid>.<random>". The cache is used only in a real directory
-# owned by this user. Ages are taken at the moment of each decision (now_s),
-# not at script start.
+# token "<ts>.<pid>.<random>" (pid: the statusline that took it) and, once the
+# refresh runs, its pid in "pid". A lock whose process is gone is void at once,
+# or, if another process of this user got the same pid, at LOCK_STALE.
+# The cache is used only in a real directory owned by this user. Ages are taken
+# at the moment of each decision (now_s), not at script start.
 is_file() { [ -f "$1" ] && [ ! -L "$1" ]; } # never open a FIFO, device or symlink
 
-cache_get() { # <file> <magic> <key> -> C_TS C_A C_B; 0 = well-formed entry
+cache_get() { # <file> <magic> <key> -> C_TS C_A C_B C_COST; 0 = well-formed entry
   local m k e
-  C_TS=""; C_A=""; C_B=""
+  C_TS=""; C_A=""; C_B=""; C_COST=""
   is_file "$1" || return 1
   {
     IFS= read -r C_TS; IFS= read -r m; IFS= read -r k
-    IFS= read -r C_A; IFS= read -r C_B; IFS= read -r e
+    IFS= read -r C_A; IFS= read -r C_B; IFS= read -r C_COST; IFS= read -r e
   } 2>/dev/null < "$1" || return 1
-  [ "$m" = "$2" ] && [ "$k" = "$3" ] && [ "$e" = "end" ] && is_int "$C_TS"
+  [ "$m" = "$2" ] && [ "$k" = "$3" ] && [ "$e" = "end" ] && is_int "$C_TS" && is_int "$C_COST"
+}
+
+entry_get() { # <file> <magic> <key> -> C_AGE and cache_get's; 0 = usable, however old
+  cache_get "$@" || return 1
+  C_AGE=$((NOW_T - C_TS))
+  # stamped up to 5 s ahead: clock granularity between concurrent runs
+  [ "$C_AGE" -lt 0 ] && [ "$C_AGE" -ge -5 ] && C_AGE=0
+  [ "$C_AGE" -ge 0 ] # further in the future: a miss
+}
+
+entry_fresh() { # is the entry just read younger than its TTL? A slow computation earns a longer one
+  local ttl=$((C_COST * COST_FACTOR))
+  [ "$ttl" -gt "$COST_TTL_MAX" ] && ttl=$COST_TTL_MAX
+  [ "$ttl" -lt "$CACHE_TTL" ] && ttl=$CACHE_TTL
+  [ "$C_AGE" -lt "$ttl" ]
 }
 
 TOKEN="" # owner token of the lock this run took last
@@ -228,25 +258,49 @@ lock_owned() { # <lockdir>: 0 = the lock exists and holds this run's token
   [ "$TOK" = "$TOKEN" ]
 }
 
-lock_take() { # <lockdir> <entry age, "" = no entry>: 0 = this run holds the lock
-  local lk="$1" lts
-  [ -L "$lk" ] && return 1 # never act on a symlink
+lock_alive() { # <lockdir> <lock age>, TOK read: 0 = the process behind the lock still runs
+  local p=""
+  if is_file "$1/pid"; then { IFS= read -r p < "$1/pid"; } 2>/dev/null; fi
+  if ! is_int "$p"; then
+    [ "$2" -lt 10 ] && return 0 # its refresh may be about to write its pid
+    p="${TOK#*.}"; p="${p%%.*}"
+  fi
+  is_int "$p" && [ "$p" -gt 1 ] && kill -0 "$p" 2>/dev/null
+}
+
+lock_take() { # <lockdir> <entry age, "" = no entry>: 0 = taken, 1 = another run has it, 2 = no lock possible here
+  local lk="$1" was age i
+  [ -L "$lk" ] && return 2 # never act on a symlink
   if [ -e "$lk" ]; then
-    [ -d "$lk" ] && [ -O "$lk" ] || return 1 # not a lock of ours: leave it alone
+    [ -d "$lk" ] && [ -O "$lk" ] || return 2 # not a lock of ours: leave it alone
     lock_token "$lk"
-    lts="${TOK%%.*}"
-    if is_int "$lts"; then
-      # the holder's token: live until LOCK_STALE old
-      [ $((NOW_T - lts)) -lt "$LOCK_STALE" ] && [ $((lts - NOW_T)) -le 5 ] && return 1
+    # nothing to serve and no token yet: give a holder that is just about to
+    # write it a moment (builtins only) before calling the lock abandoned
+    for ((i = 0; i < 500; i++)); do
+      [ -z "$TOK" ] && [ -z "$2" ] && [ -d "$lk" ] || break
+      lock_token "$lk"
+    done
+    was="$TOK"
+    if is_int "${was%%.*}"; then
+      age=$((NOW_T - ${was%%.*}))
+      [ "$age" -lt "$LOCK_STALE" ] && [ "$age" -ge -5 ] && lock_alive "$lk" "$age" && return 1
     else
       # no token (its holder sits between mkdir and the token write, or died
       # there): age unknown, so it is broken only once the entry has gone
-      # unrefreshed for LOCK_STALE past its TTL, or when there is no entry
-      [ -n "$2" ] && [ "$2" -lt $((CACHE_TTL + LOCK_STALE)) ] && return 1
+      # unrefreshed well past its TTL, when there is no entry, or when the
+      # refresh it names in "pid" is gone
+      lock_alive "$lk" 0 && [ -n "$2" ] && [ "$2" -lt $((CACHE_TTL + NO_LOCK_GRACE)) ] && return 1
     fi
-    rm -rf "$lk" 2>/dev/null # a dead holder's lock: break it, retry once
+    if ! rm -rf "$lk" 2>/dev/null; then # a dead holder's lock: break it
+      lock_token "$lk"
+      [ -e "$lk" ] && [ "$TOK" = "$was" ] && return 2
+      return 1
+    fi
   fi
-  mkdir -m 700 "$lk" 2>/dev/null || return 1
+  if ! mkdir -m 700 "$lk" 2>/dev/null; then
+    [ -w "$CACHE_DIR" ] && return 1 # another run was faster
+    return 2
+  fi
   TOKEN="$NOW_T.$$.$RANDOM"
   set -C
   { printf '%s\n' "$TOKEN" > "$lk/owner"; } 2>/dev/null
@@ -254,7 +308,7 @@ lock_take() { # <lockdir> <entry age, "" = no entry>: 0 = this run holds the loc
   return 0
 }
 
-# publish <file> <lockdir> <magic> <key>: C_TS_NEW/C_A/C_B as an entry, via
+# publish <file> <lockdir> <magic> <key>: C_TS_NEW/C_A/C_B/COST as an entry, via
 # this run's own staging file, if the entry there is missing, invalid,
 # stamped > 5 s in the future, or older than C_TS_NEW; on an equal stamp only
 # the lock holder publishes (the lock breaks ties, never beats newer data).
@@ -264,7 +318,7 @@ publish() {
     stage="$1.tmp.$NOW_T.$$.$RANDOM"
     { [ -e "$stage" ] || [ -L "$stage" ]; } && exit 1
     set -C
-    printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$C_TS_NEW" "$3" "$4" "$C_A" "$C_B" end > "$stage" || exit 1
+    printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$C_TS_NEW" "$3" "$4" "$C_A" "$C_B" "$COST" end > "$stage" || exit 1
     now_s
     if ! cache_get "$1" "$3" "$4" || [ "$C_TS" -gt $((NOW_T + 5)) ] ||
        [ "$C_TS" -lt "$C_TS_NEW" ] || { [ "$C_TS" -eq "$C_TS_NEW" ] && lock_owned "$2"; }; then
@@ -292,50 +346,95 @@ sweep_stages() {
   [ ${#old[@]} -eq 0 ] || rm -f -- "${old[@]}" 2>/dev/null
 }
 
-# cached <name> <key> <hash> <compute-fn> [force]: C_A/C_B from a fresh
-# entry, else from <compute-fn> ("force" skips straight to computing). While
-# another run holds the lock, a stale entry is served, but only while it is
-# younger than TTL + LOCK_STALE; past that this run computes inline.
-# C_AGE = age in seconds of what is served, C_SRC_TS = when its data was
-# read, C_COMPUTED = 1 if <compute-fn> ran in this run (0: from the cache).
-# <compute-fn> sets C_TS_NEW to when its data was read (default: now).
-cached() {
-  # fleet v2: its tuple lost the 5h sum (2026-11-10), so a v1 entry is a miss, never misread
-  local file="$CACHE_DIR/$1-$3" magic="llmux-statusline-$1-v1" key="$2" fn="$4" lk age=""
-  [ "$1" = fleet ] && magic="llmux-statusline-fleet-v2"
+compute() { # <compute-fn> -> C_A C_B C_TS_NEW (when the data was read) COST
+  local t0
+  now_s; t0=$NOW_T; C_TS_NEW=$NOW_T
+  "$1"
+  now_s; COST=$((NOW_T - t0))
+}
+
+refresh_work() { # <file> <lockdir> <magic> <key> <compute-fn>
   now_s
-  C_AGE=0; C_TS_NEW="$NOW_T"; C_COMPUTED=1
-  if [ "$CACHE_TTL" -eq 0 ] || [ -z "$3" ]; then "$fn"; C_SRC_TS=$C_TS_NEW; return 0; fi
+  sweep_stages "$1"
+  compute "$5"
+  publish "$1" "$2" "$3" "$4"
+  lock_owned "$2" && rm -rf "$2" 2>/dev/null
+}
+
+# The detached refresh: does the work, and stops it (its own process group,
+# itself included) when it hangs. Without a limit a hung git would stay forever:
+# Claude Code no longer sees it. A daemon that git or llmux put in a session of
+# its own (git's fsmonitor) is meant to stay and is not touched.
+refresh() {
+  local r=""
+  # not `IFS= read ... < <(...)`: bash 3.2 hands that empty IFS to the <( ) too
+  exec 8< <(refresh_work "$@"; echo done)
+  IFS= read -r -t "$LOCK_STALE" -u 8 r
+  [ "$r" = done ] || kill -TERM 0
+}
+
+# start_refresh: run refresh() out of reach of Claude Code's cancel, which
+# signals every descendant and every process group of the run. `set -m` gives it
+# a group of its own; its parent, the <( ) subshell, exits at once, so it is no
+# longer a descendant either. Both are needed. refresh() keeps the write end of
+# fd 9 open as its stdout, so a read there waits until it ends (EOF).
+start_refresh() { # same arguments as refresh_work
+  exec 9< <(
+    exec 2>/dev/null
+    set -m
+    refresh "$@" < /dev/null &
+    printf '%s\n' "$!" > "$2/pid"
+  )
+}
+
+# cached <name> <key> <hash> <compute-fn> <placeholder>: C_A/C_B from a fresh
+# entry; else one run starts a refresh, waits REFRESH_WAIT s for it, and every
+# run prints the entry there is by then (<placeholder> if none).
+# C_AGE = age in seconds of what is served.
+cached() {
+  # git v2 / fleet v3: entries carry their cost since 2026-12-25; older ones are a miss, never misread
+  local file="$CACHE_DIR/$1-$3" magic="llmux-statusline-$1-v2" key="$2" fn="$4" age=""
+  [ "$1" = fleet ] && magic="llmux-statusline-fleet-v3"
+  C_AGE=0
+  if [ "$CACHE_TTL" -eq 0 ] || [ -z "$3" ]; then compute "$fn"; return 0; fi
   if [ ! -e "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; then
     ( umask 077; exec mkdir -p "$CACHE_DIR" ) 2>/dev/null
   fi
   if ! { [ -d "$CACHE_DIR" ] && [ -O "$CACHE_DIR" ] && [ ! -L "$CACHE_DIR" ]; }; then
-    "$fn"; C_SRC_TS=$C_TS_NEW; return 0
+    compute "$fn"; return 0
   fi
-  if [ "${5:-}" != force ] && cache_get "$file" "$magic" "$key"; then
-    age=$((NOW_T - C_TS))
-    # stamped up to 5 s ahead: clock granularity between concurrent runs
-    [ "$age" -lt 0 ] && [ "$age" -ge -5 ] && age=0
-    if [ "$age" -ge 0 ]; then
-      C_AGE=$age; C_SRC_TS=$C_TS; C_COMPUTED=0
-      [ "$age" -lt "$CACHE_TTL" ] && return 0
-    else
-      age="" # from the future: a miss
-    fi
+  now_s
+  if entry_get "$file" "$magic" "$key"; then
+    entry_fresh && return 0
+    age=$C_AGE
   fi
-  lk="$file.lock"
-  if lock_take "$lk" "$age"; then
-    sweep_stages "$file" # aged by the same NOW_T as the lock
-    C_AGE=0; C_COMPUTED=1
-    "$fn"; C_SRC_TS=$C_TS_NEW
-    publish "$file" "$lk" "$magic" "$key"
-    lock_owned "$lk" && rm -rf "$lk" 2>/dev/null
-    return 0
-  fi
-  [ -n "$age" ] && [ "$age" -lt $((CACHE_TTL + LOCK_STALE)) ] && return 0 # stale, bounded
-  C_AGE=0; C_COMPUTED=1
-  "$fn"; C_SRC_TS=$C_TS_NEW
-  publish "$file" "$lk" "$magic" "$key" # newest data wins
+  lock_take "$file.lock" "$age"
+  case $? in
+    0)
+      now_s # another run may have finished its refresh since the entry was read
+      if entry_get "$file" "$magic" "$key" && entry_fresh; then
+        rm -rf "$file.lock" 2>/dev/null
+        return 0
+      fi
+      start_refresh "$file" "$file.lock" "$magic" "$key" "$fn"
+      IFS= read -r -t "$REFRESH_WAIT" -u 9 _
+      exec 9<&-
+      now_s ;;
+    2) # nobody can refresh this entry in the background
+      if [ -z "$age" ] || [ "$age" -ge $((CACHE_TTL + NO_LOCK_GRACE)) ]; then
+        compute "$fn"; C_AGE=0
+        publish "$file" "$file.lock" "$magic" "$key" # newest data wins
+        return 0
+      fi ;;
+  esac
+  entry_get "$file" "$magic" "$key" || { C_AGE=0; C_A="$5"; C_B=""; }
+}
+
+age_mark() { # -> AM = " (3m ago)" when the value just served is AGE_SHOWN s old or more
+  AM=""
+  [ "$C_AGE" -ge "$AGE_SHOWN" ] || return 0
+  if [ "$C_AGE" -ge 3600 ]; then AM="$((C_AGE / 3600))h"; else AM="$((C_AGE / 60))m"; fi
+  AM=" ${DIM}(${AM} ago)${RESET}"
 }
 
 # --- Model (+ effort level + fast mode): e.g. "Fable 5 high" / "sol[1m] max fast" ---
@@ -473,11 +572,9 @@ case "$cwd" in
   /*) case "$git_key" in *$'\n'*) git_hash="" ;; esac ;;
   *) git_hash="" ;;
 esac
-git_segment() { # [force] -> git_seg, GIT_TS (when its data was read), GIT_RAN
-  cached git "$git_key" "$git_hash" git_compute "${1:-}"
-  git_seg="$C_A"; GIT_TS="$C_SRC_TS"; GIT_RAN="$C_COMPUTED"
-}
-git_segment
+cached git "$git_key" "$git_hash" git_compute "${DIM}git …${RESET}"
+age_mark
+git_seg="$C_A$AM"
 
 # --- Rate limits (rightmost): llmux fleet sums when routed through llmux,
 # --- else the session's own 7d window ---
@@ -614,16 +711,17 @@ fleet_fetch() { # -> C_A = daemon port, C_B = summary tuple (both empty: no usab
 }
 
 join_parts() { local IFS=' '; rate_seg="${parts[*]}"; }
-rate_segment() { # [force] -> rate_seg, FLEET_TS (when the fleet answer was read; "" = not asked), FLEET_RAN
-  rate_seg=""; FLEET_TS=""; FLEET_RAN=1
+rate_segment() { # -> rate_seg
+  rate_seg=""
   # Clock for this segment (blink phase, payload countdowns): read after the
   # git work, as the original script's `date` call was.
   now_s; NOW_R=$NOW_T
   if [ -n "$target" ] && command -v "$LLMUX_BIN" >/dev/null 2>&1; then
     # Cached per resolved executable + target (failures too, so a dead daemon
     # is asked once per TTL, not once per refresh of every session).
-    cached fleet "$LLMUX_KEY" "$fleet_hash" fleet_fetch "${1:-}"
-    daemon_port="$C_A"; fleet_tuple="$C_B"; FLEET_TS="$C_SRC_TS"; FLEET_RAN="$C_COMPUTED"
+    cached fleet "$LLMUX_KEY" "$fleet_hash" fleet_fetch ""
+    daemon_port="$C_A"; fleet_tuple="$C_B"
+    age_mark
     if [ "$target" = "local" ]; then
       # Guard: the local daemon we asked must be the one the session points at.
       url_port="${ANTHROPIC_BASE_URL#*://}"; url_port="${url_port%%/*}"
@@ -650,6 +748,7 @@ rate_segment() { # [force] -> rate_seg, FLEET_TS (when the fleet answer was read
           cdx="${CYAN}CDX(${cx_n})${RESET} ${DIM}7d:${RESET} ${PC}${cx7}%${RESET}${RS}"
           if [ -n "$rate_seg" ]; then rate_seg="${rate_seg}${DIM} | ${RESET}${cdx}"; else rate_seg="$cdx"; fi
         fi
+        [ -n "$rate_seg" ] && rate_seg="$rate_seg$AM"
       fi
     fi
   fi
@@ -693,23 +792,6 @@ rate_segment() { # [force] -> rate_seg, FLEET_TS (when the fleet answer was read
   fi
 }
 rate_segment
-
-# Invariant 3 at print time: a value taken from the cache may have aged past
-# TTL + LOCK_STALE while this run did slow work after choosing it (llmux, or
-# recomputing the other segment). Until no cached value is expired at the
-# current time, recompute the expired one. A recomputed segment is no longer
-# a cached value, so each segment is recomputed at most once: at most two
-# passes, then print. Builtins only when nothing has expired.
-cached_expired() { # <ts> <ran>: 0 = a cached value at least TTL + LOCK_STALE old now
-  [ "$2" = 0 ] && is_int "$1" && [ $((NOW_T - $1)) -ge $((CACHE_TTL + LOCK_STALE)) ]
-}
-while :; do
-  now_s
-  if cached_expired "${GIT_TS:-}" "${GIT_RAN:-1}"; then git_segment force
-  elif cached_expired "${FLEET_TS:-}" "${FLEET_RAN:-1}"; then rate_segment force
-  else break
-  fi
-done
 
 # --- Assemble one compact line ---
 segments=("$model_seg" "$ctx" "${BLUE}${dir_display}${RESET}" "$git_seg")
