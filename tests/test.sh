@@ -674,7 +674,7 @@ cancelled7() { # one run, cancelled the way Claude Code does it after $1 s
 CD="$LLMUX_STATUSLINE_CACHE_DIR/cancel"
 export LLMUX_STATUSLINE_REFRESH_WAIT=1 GIT_STATUS_TAKES=6
 for i in 1 2 3; do cancelled7 0.8; done
-run7 "$GSTUB/out"
+run7 "$GSTUB/out" # their refresh runs already: no wait at all
 expect_contains "cancelled runs, nothing cached yet: placeholder, no wait for git" "$(line7 "$GSTUB/out")" "| git …"
 expect_eq "cancelled runs: one git status between them" "$(statuses)" 1
 ge=""; n=0
@@ -719,8 +719,11 @@ expect_eq       "old values: git never asked"  "$(statuses)" "$before"
 # its lock does not keep the next one out.
 CD="$LLMUX_STATUSLINE_CACHE_DIR/hang"
 before=$(statuses)
-export LLMUX_STATUSLINE_REFRESH_WAIT=1 LLMUX_STATUSLINE_LOCK_STALE=3
-GIT_STATUS_TAKES=60 run7 "$GSTUB/out"
+export LLMUX_STATUSLINE_REFRESH_WAIT=1 LLMUX_STATUSLINE_LOCK_STALE=5
+t0=$(perl -MTime::HiRes=time -e 'print time')
+GIT_STATUS_TAKES=60 LLMUX_STATUSLINE_REFRESH_WAIT=2 run7 "$GSTUB/out"
+expect_eq "the starter waits REFRESH_WAIT (2 s), not for the refresh (60 s) and not 0 s" \
+  "$(perl -MTime::HiRes=time -e '$d = time - $ARGV[0]; print $d >= 1.5 && $d < 20 ? "ok" : $d' "$t0")" ok
 hung=$(tail -n 1 "$GLOG")
 expect_eq "hung git: alive after the statusline returned" "$(kill -0 "$hung" 2>/dev/null && echo alive)" alive
 n=0; while kill -0 "$hung" 2>/dev/null && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done

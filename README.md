@@ -144,7 +144,8 @@ value; from one minute on they add its age, for example `main* (3m ago)`. With n
 value yet they print `git …`. The llmux
 countdowns are aged from the moment llmux answered, so they stay accurate to
 about a second. The cache is used only in a directory owned by you; a foreign
-or symlinked directory just turns it off. The default directory is created
+or symlinked directory just turns it off, and then every refresh of every session
+runs git itself. The default directory is created
 mode 700. If you point `LLMUX_STATUSLINE_CACHE_DIR` somewhere else, make that
 directory private yourself (`chmod 700`, owned by you, no ACLs granting others
 write): the script cannot check its mode or ACLs without starting a process.

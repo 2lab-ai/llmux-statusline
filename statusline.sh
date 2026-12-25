@@ -196,6 +196,8 @@ now_s() { # -> NOW_T = wall clock now, no fork (+-1 s)
 #   3. At most one live refresh per key, however slow it is and however many
 #      sessions wait for it: an expired entry is served, not recomputed inline,
 #      while its refresh runs. A value AGE_SHOWN s old or more says so.
+#      (Where no lock can be made -- a read-only cache directory, a foreign or
+#      symlinked lock -- the cache is as good as off: every run computes.)
 #   4. A refresh outlives the statusline that started it, but not LOCK_STALE.
 # The refresh lock is advisory. The windows between an owner/age check and the
 # mv/rm that follows are accepted: their only possible effects are a duplicate
@@ -210,7 +212,8 @@ now_s() { # -> NOW_T = wall clock now, no fork (+-1 s)
 # Only regular files are read; anything else, or anything that does not
 # parse, is a miss. The lock (<entry>.lock) is a directory holding the owner's
 # token "<ts>.<pid>.<random>" (pid: the statusline that took it) and, once the
-# refresh runs, its pid in "pid". A lock whose process is gone is void at once.
+# refresh runs, its pid in "pid". A lock whose process is gone is void at once,
+# or, if another process of this user got the same pid, at LOCK_STALE.
 # The cache is used only in a real directory owned by this user. Ages are taken
 # at the moment of each decision (now_s), not at script start.
 is_file() { [ -f "$1" ] && [ ! -L "$1" ]; } # never open a FIFO, device or symlink
@@ -360,7 +363,8 @@ refresh_work() { # <file> <lockdir> <magic> <key> <compute-fn>
 
 # The detached refresh: does the work, and stops it (its own process group,
 # itself included) when it hangs. Without a limit a hung git would stay forever:
-# Claude Code no longer sees it.
+# Claude Code no longer sees it. A daemon that git or llmux put in a session of
+# its own (git's fsmonitor) is meant to stay and is not touched.
 refresh() {
   local r=""
   # not `IFS= read ... < <(...)`: bash 3.2 hands that empty IFS to the <( ) too
@@ -372,7 +376,8 @@ refresh() {
 # start_refresh: run refresh() out of reach of Claude Code's cancel, which
 # signals every descendant and every process group of the run. `set -m` gives it
 # a group of its own; its parent, the <( ) subshell, exits at once, so it is no
-# longer a descendant either. Both are needed. fd 9 reads EOF when it ends.
+# longer a descendant either. Both are needed. refresh() keeps the write end of
+# fd 9 open as its stdout, so a read there waits until it ends (EOF).
 start_refresh() { # same arguments as refresh_work
   exec 9< <(
     exec 2>/dev/null
