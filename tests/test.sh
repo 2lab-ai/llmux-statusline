@@ -6,7 +6,7 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-SCRIPT=../statusline.sh
+SCRIPT="${STATUSLINE_SCRIPT:-../statusline.sh}"
 STRIP=$'s/\033\\[[0-9;]*m//g'
 REV=$'\033[7m'
 INPUT='{"model":{"display_name":"T"},"workspace":{"current_dir":"/tmp"},"context_window":{"context_window_size":1000000,"current_usage":{"input_tokens":0,"output_tokens":0,"cache_creation_input_tokens":0,"cache_read_input_tokens":0}}}'
@@ -15,6 +15,10 @@ fail=0
 # Private cache dir: never read or write the user's ~/.cache from tests.
 LLMUX_STATUSLINE_CACHE_DIR="$(mktemp -d)"
 export LLMUX_STATUSLINE_CACHE_DIR
+# A run waits for the refresh it started, so what it prints does not depend on
+# how loaded the machine is; the cancel tests below use the real 1 s.
+export LLMUX_STATUSLINE_REFRESH_WAIT=30
+export LLMUX_STATUSLINE_LOCK_STALE=30
 trap 'chmod -R u+rwx "$LLMUX_STATUSLINE_CACHE_DIR" 2>/dev/null; rm -rf "$LLMUX_STATUSLINE_CACHE_DIR"' EXIT
 
 run_with_fixture() { # $1 fixture file [$2 keep-colors] -> statusline output
@@ -178,23 +182,39 @@ done
 
 # Refresh lock: advisory, a directory holding "<ts>.<pid>.<random>". While a
 # live holder refreshes, a stale entry is served instead of a second llmux
-# call; a holder's lock 30 s old is broken.
+# call; the lock of a process that is gone is void, any lock 30 s old is.
+sleep 0 & DEAD=$!; wait "$DEAD" # a pid that is gone; $$ is one that is not
 lock_as() { # $1 = owner token: a lock held by another run
   rm -rf "$f.lock"; mkdir "$f.lock"; printf '%s\n' "$1" > "$f.lock/owner"
 }
 locks() { ls "$CD" | grep -c '\.lock$'; }
 before=$(calls)
-lock_as 1030.1.1
+lock_as 1015.$$.1
 out=$(run_cached 1030)
 expect_eq       "live lock + stale entry: no duplicate llmux call" "$(calls)" "$before"
 expect_contains "live lock + stale entry: stale entry served, countdown aged" "$out" "CDX(1) 7d: 75% ↻16m51s"
-lock_as 1000.1.1
+lock_as 1000.$$.1
 out=$(run_cached 1030)
-expect_eq       "dead lock (30 s old) broken: recomputed" "$(calls)" $((before + 1))
-expect_eq       "dead lock broken: entry republished at 1030, lock released" "$(head -n 1 "$f"),$(locks)" "1030,0"
+expect_eq       "lock 30 s old broken: recomputed" "$(calls)" $((before + 1))
+expect_eq       "lock 30 s old broken: entry republished at 1030, lock released" "$(head -n 1 "$f"),$(locks)" "1030,0"
+before=$(calls)
+lock_as 1031.$DEAD.1
+run_cached 1040 >/dev/null
+expect_eq       "lock 9 s old, its run gone, no refresh pid yet: honored" "$(calls)" "$before"
+run_cached 1041 >/dev/null
+expect_eq       "lock 10 s old, its run gone, no refresh pid: void" "$(calls),$(head -n 1 "$f"),$(locks)" "$((before + 1)),1041,0"
+lock_as 1051.$DEAD.1; echo $$ > "$f.lock/pid"
+run_cached 1070 >/dev/null
+expect_eq       "lock 19 s old, its run gone but its refresh alive: honored" "$(calls)" "$((before + 1))"
+lock_as 1070.$$.1; echo "$DEAD" > "$f.lock/pid"
+run_cached 1070 >/dev/null
+expect_eq       "fresh lock whose refresh is gone: void at once" "$(calls),$(head -n 1 "$f"),$(locks)" "$((before + 2)),1070,0"
+rm -rf "$f.lock"; mkdir "$f.lock"; echo "$DEAD" > "$f.lock/pid"
+run_cached 1080 >/dev/null
+expect_eq       "lock without a token whose refresh is gone: void at once" "$(calls),$(head -n 1 "$f"),$(locks)" "$((before + 3)),1080,0"
 
-# Stale serving is bounded: an entry 100 s old (> TTL + LOCK_STALE = 40) is
-# not served even when the lock can be neither honored nor removed.
+# With a lock that can be neither honored nor removed nobody can refresh in the
+# background: an entry more than 30 s past its TTL is computed inline.
 lock_as 1030.1.1; chmod 555 "$f.lock" # holder's lock this user cannot remove
 before=$(calls)
 out=$(run_cached 1130)
@@ -233,7 +253,7 @@ CD="$LLMUX_STATUSLINE_CACHE_DIR/interleave"
 stamp() { sed "1s/.*/$1/" "$f" > "$f.t" && mv "$f.t" "$f"; } # entry with data read at $1
 
 put_entry() { # $1 = ts, $2 = summary tuple: a valid entry with other data
-  { echo "$1"; sed -n '2,4p' "$f"; echo "$2"; echo end; } > "$f.t" && mv "$f.t" "$f"
+  { echo "$1"; sed -n '2,4p' "$f"; echo "$2"; echo 0; echo end; } > "$f.t" && mv "$f.t" "$f"
 }
 OTHER="9 900 900 61800 1 75 1030"
 
@@ -261,11 +281,11 @@ expect_eq       "tie, lock taken over: no stderr" "$(cat "$SIG/err")" ""
 # (b) Superseded refresher whose data is NEWER than the entry: publishes.
 rm -rf "$f.lock"; stamp 1000
 bg_refresh 1015
-lock_as 1015.1.1
+lock_as 1015.$$.1
 : > "$SIG/go"; wait "$BG_PID"
 expect_eq       "superseded publisher with newer data: published" "$(head -n 1 "$f"),$(tail -n 1 "$f")" "1015,end"
 expect_eq       "superseded publisher: staging file gone" "$(ls "$CD" | grep -c '\.tmp\.')" 0
-expect_eq       "superseded publisher: the other holder's lock left alone" "$(cat "$f.lock/owner")" 1015.1.1
+expect_eq       "superseded publisher: the other holder's lock left alone" "$(cat "$f.lock/owner")" 1015.$$.1
 
 # (b2) Lock with no token yet (its creator between mkdir and the token
 #      write): not taken over until the entry is TTL + LOCK_STALE old.
@@ -280,16 +300,16 @@ run_cached 1040 >/dev/null
 expect_eq       "tokenless lock, entry 40 s old: taken over and refreshed" "$(calls)" $((before + 1))
 expect_eq       "tokenless lock taken over: republished, lock released" "$(head -n 1 "$f"),$(locks)" "1040,0"
 
-# (c) Killed holder: its lock is honored for LOCK_STALE, then expires.
+# (c) The statusline is killed while its refresh runs: the refresh goes on,
+#     keeps the lock honored, publishes and releases it.
 bg_refresh 1055
-kill -9 "$BG_PID"; wait "$BG_PID" 2>/dev/null || true; : > "$SIG/go"
-expect_eq       "killed holder: its lock is left behind" "$(cut -d. -f1 "$f.lock/owner")" 1055
+kill -9 "$BG_PID"; wait "$BG_PID" 2>/dev/null || true
 before=$(calls)
 run_cached 1070 >/dev/null
-expect_eq       "killed holder's lock 15 s old: honored" "$(calls)" "$before"
-run_cached 1085 >/dev/null
-expect_eq       "killed holder's lock 30 s old: expired, refreshed" "$(calls)" $((before + 1))
-expect_eq       "killed holder's lock expired: republished, lock released" "$(head -n 1 "$f"),$(locks)" "1085,0"
+expect_eq       "killed statusline: its refresh still holds the lock" "$(calls)|$(cut -d. -f1 "$f.lock/owner")" "$before|1055"
+: > "$SIG/go"
+n=0; while [ -e "$f.lock" ] && [ $n -lt 400 ]; do sleep 0.05; n=$((n+1)); done
+expect_eq       "killed statusline: its refresh published and released the lock" "$(calls),$(head -n 1 "$f"),$(locks)" "$before,1055,0"
 STUB="$FAST_STUB"
 
 # Staging files of runs killed between writing and publishing them: the next
@@ -392,7 +412,7 @@ wait_for "$JQSIG/started"
 sleep 2
 lk=$(ls -d "$CD"/fleet-*.lock); f="${lk%.lock}"
 T1=$(date +%s)
-printf '%s\n%s\n%s\n%s\n%s\n%s\n' "$T1" llmux-statusline-fleet-v2 "$FS2|local" 3456 "$OTHER" end > "$f.new" && mv "$f.new" "$f"
+printf '%s\n%s\n%s\n%s\n%s\n%s\n%s\n' "$T1" llmux-statusline-fleet-v3 "$FS2|local" 3456 "$OTHER" 0 end > "$f.new" && mv "$f.new" "$f"
 : > "$JQSIG/go"; wait "$pid" || true
 expect_eq "real clock: lock holder with older data keeps the newer entry" "$(head -n 1 "$f")|$(sed -n 5p "$f")" "$T1|$OTHER"
 expect_eq "real clock: lock holder released its lock, dropped its staging" "$(ls "$CD" | grep -c '\.lock$\|\.tmp\.')" 0
@@ -525,10 +545,10 @@ race() { # $1 = NOW; 20 concurrent runs -> $RD/out.*
   done
   wait
 }
-all_render() { # every concurrent output is the full, error-free line
+all_render() { # $1 = what every concurrent output must show, without an error
   local f
   for f in "$RD"/out.*; do
-    [[ "$(cat "$f")" == *"$FLEET"* && "$(cat "$f")" != *STDERR:* ]] || return 1
+    [[ "$(cat "$f")" == *"$1"* && "$(cat "$f")" != *STDERR:* ]] || return 1
   done
 }
 RD="$(mktemp -d)"
@@ -540,16 +560,18 @@ run_cached 5000 >/dev/null
 before=$(calls)
 race 5020
 expect_eq "race on an expired entry: one refresh, not 20" "$(( $(calls) - before ))" 1
-expect_eq "race on an expired entry: every session renders" "$(all_render && echo ok)" ok
+expect_eq "race on an expired entry: every session renders" "$(all_render "$FLEET" && echo ok)" ok
 f=$(fleet_file)
 expect_eq "race on an expired entry: valid entry, no lock or staging left" "$(head -n 1 "$f"),$(tail -n 1 "$f"),$(ls "$CD" | grep -c '\.lock$\|\.tmp\.')" "5020,end,0"
 # Cold start (fresh install, reboot that wiped the cache): no entry to serve,
-# so every racer computes once; the lock holder publishes.
+# so one session refreshes and the others print the line without it. (A racer
+# that looks between a holder's mkdir and its token may add a refresh.)
 CD="$LLMUX_STATUSLINE_CACHE_DIR/race-cold"
 before=$(calls)
 race 6000
-expect_eq "cold-start race: each session computes once" "$(( $(calls) - before ))" 20
-expect_eq "cold-start race: every session renders" "$(all_render && echo ok)" ok
+n=$(( $(calls) - before ))
+expect_eq "cold-start race: one refresh (at most one more), not 20" "$([ $n -ge 1 ] && [ $n -le 2 ] && echo ok || echo "$n")" ok
+expect_eq "cold-start race: every session renders" "$(all_render "T | ctx" && echo ok)" ok
 f=$(fleet_file)
 expect_eq "cold-start race: valid entry, no lock or staging left" "$(head -n 1 "$f"),$(tail -n 1 "$f"),$(ls "$CD" | grep -c '\.lock$\|\.tmp\.')" "6000,end,0"
 STUB="$FAST_STUB"
@@ -616,94 +638,96 @@ cdx="${out##*CDX(1) 7d: 75% ↻}"; m="${cdx%%m*}"; sec="${cdx#*m}"; sec="${sec%%
 aged=$((1030 - (m * 60 + sec)))
 expect_eq "fleet hit after a 3 s git refresh: aged by post-git time (>= 2 s)" "$([ "$aged" -ge 2 ] && [ "$aged" -lt 100 ] && echo ok || echo "aged $aged s: $out")" ok
 
-# Invariant 3 at print time (real clock; TTL 3 s + LOCK_STALE 1 s = a 4 s
-# bound): a git hit is chosen first, then an llmux call takes 5 s. The git
-# segment would be printed 5 s old, so it is computed again before printing.
-CD="$LLMUX_STATUSLINE_CACHE_DIR/printbound"
-REPO3="$(mktemp -d)"
-git -C "$REPO3" init -q -b main
-git -C "$REPO3" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
-FA="$(mktemp -d)/llmux"; FB="$(mktemp -d)/llmux"
-printf '#!/bin/bash\ncat "%s"\n' "$PWD/fixture-coupling.json" > "$FA"
-printf '#!/bin/bash\nsleep 5\ncat "%s"\n' "$PWD/fixture-coupling.json" > "$FB"
-chmod +x "$FA" "$FB"
-run3() { # $1 = llmux stub
-  echo '{"model":{"display_name":"T"},"workspace":{"current_dir":"'"$REPO3"'"}}' \
-    | ANTHROPIC_BASE_URL=http://localhost:3456 LLMUX_STATUSLINE_BIN="$1" LLMUX_STATUSLINE_CACHE_TTL=3 \
-      LLMUX_STATUSLINE_LOCK_STALE=1 LLMUX_STATUSLINE_CACHE_DIR="$CD" bash "$SCRIPT" 2>"$err" | sed "$STRIP"
-  if [ -s "$err" ]; then echo "STDERR: $(cat "$err")"; fi
+# 7. A refresh slower than Claude Code's patience. Claude Code cancels a
+#    statusline that still runs at the next refresh: SIGTERM to every descendant
+#    and to every process group of the run (2.1.358, measured 2026-12-25).
+#    Whatever was computed inline is then lost and started again by the next
+#    run of every session. Here `git status` takes 6 s and runs are cancelled.
+tree() { local c; for c in $(pgrep -P "$1"); do echo "$c"; tree "$c"; done; }
+REPO7="$(mktemp -d)"
+git -C "$REPO7" init -q -b main
+git -C "$REPO7" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
+git -C "$REPO7" branch -q base
+git -C "$REPO7" branch -q -u base
+printf 'a\nb\n' > "$REPO7/file"; git -C "$REPO7" add file
+git -C "$REPO7" -c user.name=t -c user.email=t@t commit -q -m two
+printf 'a\nc\nd\n' > "$REPO7/file"
+GLOG="$(mktemp)"; GSTUB="$(mktemp -d)"
+printf '#!/bin/bash\nif [ "$4" = status ]; then echo "$$" >> "%s"; sleep "${GIT_STATUS_TAKES:-0}"; fi\nexec %s "$@"\n' "$GLOG" "$(command -v git)" > "$GSTUB/git"
+chmod +x "$GSTUB/git"
+statuses() { wc -l < "$GLOG" | tr -d ' '; }
+echo '{"model":{"display_name":"T"},"workspace":{"current_dir":"'"$REPO7"'"}}' > "$GSTUB/in"
+run7() { # $1 = output file; env from the caller
+  PATH="$GSTUB:$PATH" ANTHROPIC_BASE_URL= LLMUX_STATUSLINE_BIN=/nonexistent LLMUX_STATUSLINE_CACHE_DIR="$CD" \
+    bash "$SCRIPT" < "$GSTUB/in" > "$1" 2>"$err"
 }
-expect_contains "print-time bound: setup run sees a clean repo" "$(run3 "$FA")" "| main |"
-echo change > "$REPO3/file"
-out=$(run3 "$FB")
-expect_contains "print-time bound: git hit computed again after a 5 s llmux call" "$out" "| main* |"
-expect_contains "print-time bound: fleet segment shown" "$out" "$FLEET"
-
-# Invariant 3 is a fixpoint over the segments: recomputing one segment can
-# push a cached value of the other past the bound, which is then recomputed
-# too (each at most once). Real clock, TTL 3 s + LOCK_STALE 3 s = a 6 s bound;
-# every delay keeps >= 2 s from a boundary (ages are whole seconds, +-1 each
-# side). The time between choosing a segment and the final check is made by
-# the fleet render: a reset with a fraction takes the awk path, and a PATH
-# awk stub takes 3 s.
-FLOATC="$(mktemp)"; FLOATF="$(mktemp)"
-FRAC='(.accounts[] | select(.group == "claude") | .seven_day.resets_in_secs) |= (if . == null then . else . + 0.5 end)'
-jq "$FRAC" fixture-coupling.json > "$FLOATC"
-jq "$FRAC" fixture-fleet.json > "$FLOATF"
-SLOWAWK="$(mktemp -d)"
-printf '#!/bin/bash\nsleep 3\nexec %s "$@"\n' "$(command -v awk)" > "$SLOWAWK/awk"
-SLOWGIT5="$(mktemp -d)"
-printf '#!/bin/bash\n[ "$4" = diff ] && sleep 5\nexec %s "$@"\n' "$(command -v git)" > "$SLOWGIT5/git"
-FX="$(mktemp -d)" # flags: slow = llmux takes 3 s, new = llmux answers the other fleet
-FL="$(mktemp -d)/llmux"
-printf '#!/bin/bash\n[ -e "%s/slow" ] && sleep 3\nif [ -e "%s/new" ]; then cat "%s"; else cat "%s"; fi\n' \
-  "$FX" "$FX" "$FLOATF" "$FLOATC" > "$FL"
-chmod +x "$SLOWAWK/awk" "$SLOWGIT5/git" "$FL"
-REPO5="$(mktemp -d)"
-git -C "$REPO5" init -q -b main
-git -C "$REPO5" -c user.name=t -c user.email=t@t commit -q --allow-empty -m init
-run5() { # $1 = PATH prefix ("" = none)
-  echo '{"model":{"display_name":"T"},"workspace":{"current_dir":"'"$REPO5"'"}}' \
-    | PATH="$1$PATH" ANTHROPIC_BASE_URL=http://localhost:3456 LLMUX_STATUSLINE_BIN="$FL" \
-      LLMUX_STATUSLINE_CACHE_TTL=3 LLMUX_STATUSLINE_LOCK_STALE=3 LLMUX_STATUSLINE_CACHE_DIR="$CD" \
-      bash "$SCRIPT" 2>"$err" | sed "$STRIP"
-  if [ -s "$err" ]; then echo "STDERR: $(cat "$err")"; fi
+line7() { sed "$STRIP" "$1"; if [ -s "$err" ]; then echo "STDERR: $(cat "$err")"; fi; }
+cancelled7() { # one run, cancelled the way Claude Code does it after $1 s
+  local pid pids
+  set -m; run7 /dev/null & pid=$!; set +m
+  sleep "$1"
+  pids="$pid $(tree "$pid")"
+  kill -TERM $pids 2>/dev/null || true
+  kill -TERM -- "-$pid" 2>/dev/null || true
+  wait "$pid" 2>/dev/null || true
 }
-entry_of() { local e; for e in "$CD/$1"-*; do case "$e" in *.lock|*.tmp.*) ;; *) printf '%s' "$e" ;; esac; done; }
-aged_by() { sed "1s/.*/$(( $(date +%s) - $2 ))/" "$1" > "$1.t" && mv "$1.t" "$1"; } # entry, seconds
-live_lock() { rm -rf "$1.lock"; mkdir "$1.lock"; printf '%s.1.1\n' "$(date +%s)" > "$1.lock/owner"; }
-COUP_SUMS="CLD(3) 7d: 110% 7df: 120%"
-FLEET_SUMS="CLD(3) 7d: 150% 7df: 150%"
+CD="$LLMUX_STATUSLINE_CACHE_DIR/cancel"
+export LLMUX_STATUSLINE_REFRESH_WAIT=1 GIT_STATUS_TAKES=6
+for i in 1 2 3; do cancelled7 0.8; done
+run7 "$GSTUB/out"
+expect_contains "cancelled runs, nothing cached yet: placeholder, no wait for git" "$(line7 "$GSTUB/out")" "| git …"
+expect_eq "cancelled runs: one git status between them" "$(statuses)" 1
+ge=""; n=0
+while [ -z "$ge" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); for i in "$CD"/git-*; do case "$i" in *.lock|*.tmp.*|*'*') ;; *) ge="$i" ;; esac; done; done
+while [ -e "$ge.lock" ] && [ $n -lt 300 ]; do sleep 0.05; n=$((n+1)); done
+expect_eq "cancelled runs: the refresh finished anyway, no lock or staging left" "$(ls "$CD" | grep -c '^git-[0-9]*$'),$(ls "$CD" | grep -c '\.lock$\|\.tmp\.' || true)" "1,0"
+run7 "$GSTUB/out"
+expect_contains "next run: full segment (dirty, ahead, +ins,-del) from the cache" "$(line7 "$GSTUB/out")" "| main* ↑1 +2,-1"
+expect_eq "next run: git not asked again" "$(statuses)" 1
 
-# (a) git: a hit. fleet: 4 s old (stale), another run holds its lock, so it
-#     is served from the cache; the 3 s render pushes it past 6 s. Its forced
-#     refresh takes 3 s + 3 s render, which pushes the cached git past 6 s:
-#     git must be recomputed as well (a single pass printed it 9 s old).
-CD="$LLMUX_STATUSLINE_CACHE_DIR/fixpoint-a"
-run5 "" >/dev/null
-echo change > "$REPO5/file" # a recomputed git segment shows "main*"
-fe=$(entry_of fleet)
-aged_by "$fe" 4
-live_lock "$fe"
-: > "$FX/slow"
-out=$(run5 "$SLOWAWK:")
-rm -f "$FX/slow"
-expect_contains "fixpoint (a): cached git recomputed after the forced fleet refresh" "$out" "| main* |"
-expect_contains "fixpoint (a): fleet shown" "$out" "$COUP_SUMS"
+# The cost of a refresh sets how long its result is good for: 10 s of rest per
+# second of work, at most 600 s, never less than the TTL.
+cost=$(sed -n 6p "$ge")
+expect_eq "entry records what the refresh cost (6 s of git status)" "$([ "$cost" -ge 5 ] && echo ok || echo "$cost")" ok
+unset GIT_STATUS_TAKES; export LLMUX_STATUSLINE_REFRESH_WAIT=30
+at7() { # $1 = cost, $2 = age -> "hit" or "refreshed"
+  local b
+  sed -e "1s/.*/$((100000 - $2))/" -e "6s/.*/$1/" "$ge" > "$ge.t" && mv "$ge.t" "$ge"
+  b=$(statuses); LLMUX_STATUSLINE_NOW=100000 run7 "$GSTUB/out"
+  if [ "$(statuses)" = "$b" ]; then echo hit; else echo refreshed; fi
+}
+expect_eq "cost 0 s: good for the TTL (10 s)"  "$(at7 0 9),$(at7 0 10)" hit,refreshed
+expect_eq "cost 4 s: good for 40 s"            "$(at7 4 39),$(at7 4 40)" hit,refreshed
+expect_eq "cost 500 s: good for 600 s at most" "$(at7 500 599),$(at7 500 600)" hit,refreshed
 
-# (b) Mirror: fleet a hit; git 4 s old (stale), lock held elsewhere, served
-#     from the cache; the 3 s render pushes it past 6 s, its forced refresh
-#     takes 5 s (git stub), which pushes the cached fleet past 6 s: the fleet
-#     must be recomputed (llmux now answers the other fleet).
-CD="$LLMUX_STATUSLINE_CACHE_DIR/fixpoint-b"
-run5 "" >/dev/null
-ge=$(entry_of git)
-aged_by "$ge" 4
-live_lock "$ge"
-: > "$FX/new"
-out=$(run5 "$SLOWAWK:$SLOWGIT5:")
-rm -f "$FX/new"
-expect_contains "fixpoint (b): cached fleet recomputed after the forced git refresh" "$out" "$FLEET_SUMS"
+# While a refresh runs an old value is shown however old it is, with its age;
+# it is never recomputed inline.
+old7() { # $1 = age -> line printed while another run's refresh is alive
+  sed -e "1s/.*/$((100000 - $1))/" -e "6s/.*/0/" "$ge" > "$ge.t" && mv "$ge.t" "$ge"
+  rm -rf "$ge.lock"; mkdir "$ge.lock"; echo "99990.$$.1" > "$ge.lock/owner"
+  LLMUX_STATUSLINE_NOW=100000 run7 "$GSTUB/out"
+  rm -rf "$ge.lock"
+  line7 "$GSTUB/out"
+}
+before=$(statuses)
+expect_absent   "value 59 s old: no age shown" "$(old7 59)" "ago)"
+expect_contains "value 5 min old: age shown"   "$(old7 300)" "| main* ↑1 +2,-1 (5m ago)"
+expect_contains "value 2 h old: age shown"     "$(old7 7200)" "| main* ↑1 +2,-1 (2h ago)"
+expect_eq       "old values: git never asked"  "$(statuses)" "$before"
+
+# A refresh that hangs is stopped at LOCK_STALE with everything it started, and
+# its lock does not keep the next one out.
+CD="$LLMUX_STATUSLINE_CACHE_DIR/hang"
+before=$(statuses)
+export LLMUX_STATUSLINE_REFRESH_WAIT=1 LLMUX_STATUSLINE_LOCK_STALE=3
+GIT_STATUS_TAKES=60 run7 "$GSTUB/out"
+hung=$(tail -n 1 "$GLOG")
+expect_eq "hung git: alive after the statusline returned" "$(kill -0 "$hung" 2>/dev/null && echo alive)" alive
+n=0; while kill -0 "$hung" 2>/dev/null && [ $n -lt 200 ]; do sleep 0.05; n=$((n+1)); done
+expect_eq "hung git: stopped at LOCK_STALE" "$(kill -0 "$hung" 2>/dev/null && echo alive || echo gone)" gone
+LLMUX_STATUSLINE_REFRESH_WAIT=30 run7 "$GSTUB/out"
+expect_contains "after a hung git: the next run refreshes at once" "$(line7 "$GSTUB/out")" "| main* ↑1 +2,-1"
+expect_eq       "after a hung git: one more git status" "$(statuses)" $((before + 2))
 
 exit $fail
 
